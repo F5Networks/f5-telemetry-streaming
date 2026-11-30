@@ -326,6 +326,58 @@ describe('System Poller / System Poller Service', () => {
 
             await forwardClock(getTimeStep(), () => reports.length >= 2);
         });
+
+        it('should defer polling cycles while CPU usage is above threshold (CPU Monitor)', async () => {
+            let busyPct = 100;
+            const jiffies = { busy: 0, idle: 0 };
+            coreStub.utilMisc.fs.promise.readFileSync.withArgs('/proc/stat').callsFake(() => {
+                jiffies.busy += busyPct;
+                jiffies.idle += 100 - busyPct;
+                return `cpu  ${jiffies.busy} 0 0 ${jiffies.idle} 0 0 0 0 0 0\n`;
+            });
+            const deferrals = () => coreStub.logger.messages.warning.filter((msg) => /Deferring polling cycle/.test(msg));
+
+            declaration = helpers.attachPoller(
+                helpers.systemPoller(),
+                helpers.system()
+            );
+            declaration.controls = {
+                class: 'Controls',
+                cpuMonitor: {
+                    enabled: true,
+                    deferInterval: 10,
+                    eventLoopLagThreshold: 0,
+                    maxDeferrals: 2,
+                    sustainedChecks: 1
+                }
+            };
+
+            createPollerMock(declaration);
+            fakeClock = stubs.clock({ fakeTimersOpts: Date.now() });
+
+            await processDeclaration(declaration);
+            assert.deepStrictEqual(service.numberOfClassicPollers, 1, 'should have 1 CLASSIC poller');
+            // Resource Monitor restarts asynchronously to apply the new config
+            await forwardClock(100, () => resourceMonitor.isCpuMonitorActive);
+
+            reports = [];
+            await forwardClock(getTimeStep(), () => reports.length >= 1);
+
+            // never blind: collected after max number of deferrals
+            assert.lengthOf(reports, 1);
+            assert.match(deferrals()[0], /hostCpu=100.00%.*Deferring polling cycle by 10 s. \(1\/2\)/);
+            assert.match(deferrals()[1], /Deferring polling cycle by 10 s. \(2\/2\)/);
+            assert.includeMatch(coreStub.logger.messages.warning, /Collecting stats anyway/);
+            assert.isTrue(service.isProcessingEnabled(), 'should not disable data processing');
+
+            // CPU usage back to normal - no more deferrals
+            busyPct = 5;
+            await forwardClock(1000, () => resourceMonitor.cpuState.thresholdStatus === 'CPU_USAGE_BELOW_THRESHOLD');
+            const numOfDeferrals = deferrals().length;
+            reports = [];
+            await forwardClock(getTimeStep(), () => reports.length >= 2);
+            assert.lengthOf(deferrals(), numOfDeferrals, 'should not defer once CPU usage is below threshold');
+        });
     });
 
     it('should enable processing by default', () => {

@@ -37,6 +37,7 @@ const PRIVATES = new WeakMap();
  *
  * @typedef {import('../appEvents').ApplicationEvents} ApplicationEvents
  * @typedef {import('../utils/config').Configuration} Configuration
+ * @typedef {import('../resourceMonitor').CpuGate} CpuGate
  * @typedef {import('../logger').Logger} Logger
  * @typedef {import('./poller').OnReportCallback} OnReportCallback
  * @typedef {import('./poller').Poller} Poller
@@ -123,6 +124,15 @@ class SystemPollerService extends Service {
 
     /** @param {ApplicationEvents} appEvents - application events */
     initialize(appEvents) {
+        /** @type {null | CpuGate} set by Resource Monitor, null when CPU Monitor disabled */
+        this._cpuGate = null;
+
+        // subscribe once, so the most recent gate survives the service restarts
+        appEvents.on('resmon.cpuGate', (gate) => {
+            this._cpuGate = gate || null;
+            this.logger.debug(`CPU gate ${this._cpuGate ? 'attached' : 'detached'}.`);
+        });
+
         // function to register subscribers
         this._registerEvents = () => {
             this._configListener = appEvents.on('config.change', onConfigEvent.bind(this), { objectify: true });
@@ -672,6 +682,9 @@ const pollerHelpers = {
             cleanupConfig: {
                 value: pollerHelpers.cleanupConfig.bind(this)
             },
+            getCpuGate: {
+                value: () => this._cpuGate || null
+            },
             getConfig: {
                 value: pollerHelpers.getConfig.bind(this)
             }
@@ -876,6 +889,7 @@ module.exports = SystemPollerService;
 /**
  * @typedef {object} ManagerProxy
  * @property {async function(poller: Poller)} cleanupConfig
+ * @property {function(): CpuGate | null} getCpuGate
  * @property {async function(poller: Poller, decrypt: boolean): SystemPollerComponent} getConfig
  */
 /**

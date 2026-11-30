@@ -199,6 +199,154 @@ describe('Declarations -> Controls', () => {
         (decl) => validateMinimal(decl),
         {
             class: 'Controls',
+            cpuMonitor: {
+                enabled: true
+            }
+        },
+        [
+            {
+                property: 'cpuMonitor',
+                optionalPropTests: true,
+                additionalPropsTests: {
+                    allowed: {
+                        checkInterval: 5,
+                        deferInterval: 60,
+                        eventLoopLagThreshold: 1000,
+                        excludeCores: [0, 2],
+                        hostCpuThresholdPercent: 85,
+                        logLevel: 'debug',
+                        maxDeferrals: 5,
+                        sustainedChecks: 3,
+                        thresholdReleasePercent: 90
+                    },
+                    notAllowed: {
+                        something: 'else'
+                    }
+                },
+                defaultValueTests: {
+                    defaultValue: undefined
+                }
+            },
+            {
+                property: 'cpuMonitor.enabled',
+                booleanTests: true,
+                defaultValueTests: {
+                    defaultValue: false
+                }
+            },
+            {
+                property: 'cpuMonitor.checkInterval',
+                defaultValueTests: {
+                    defaultValue: 5
+                },
+                numberRangeTests: {
+                    minimum: 1,
+                    maximum: 60
+                }
+            },
+            {
+                property: 'cpuMonitor.deferInterval',
+                defaultValueTests: {
+                    defaultValue: 60
+                },
+                numberRangeTests: {
+                    minimum: 10,
+                    maximum: 3600
+                }
+            },
+            {
+                property: 'cpuMonitor.eventLoopLagThreshold',
+                defaultValueTests: {
+                    defaultValue: 1000
+                },
+                numberRangeTests: {
+                    minimum: 0,
+                    maximum: 60000
+                }
+            },
+            {
+                property: 'cpuMonitor.excludeCores',
+                defaultValueTests: {
+                    defaultValue: []
+                },
+                valueTests: {
+                    invalid: [0, 0],
+                    valid: [0, 2, 4]
+                }
+            },
+            {
+                property: 'cpuMonitor.excludeCores',
+                ignoreOther: true,
+                valueTests: {
+                    invalid: [-1],
+                    valid: []
+                }
+            },
+            {
+                property: 'cpuMonitor.excludeCores',
+                ignoreOther: true,
+                valueTests: {
+                    invalid: ['core0'],
+                    valid: [1]
+                }
+            },
+            {
+                property: 'cpuMonitor.hostCpuThresholdPercent',
+                defaultValueTests: {
+                    defaultValue: 85
+                },
+                numberRangeTests: {
+                    minimum: 0,
+                    maximum: 100
+                }
+            },
+            {
+                property: 'cpuMonitor.logLevel',
+                enumTests: {
+                    allowed: ['verbose', 'debug', 'info', 'error'],
+                    notAllowed: ['my-log-level', 'warning']
+                },
+                defaultValueTests: {
+                    defaultValue: 'debug'
+                }
+            },
+            {
+                property: 'cpuMonitor.maxDeferrals',
+                defaultValueTests: {
+                    defaultValue: 5
+                },
+                numberRangeTests: {
+                    minimum: 0,
+                    maximum: 100
+                }
+            },
+            {
+                property: 'cpuMonitor.sustainedChecks',
+                defaultValueTests: {
+                    defaultValue: 3
+                },
+                numberRangeTests: {
+                    minimum: 1,
+                    maximum: 60
+                }
+            },
+            {
+                property: 'cpuMonitor.thresholdReleasePercent',
+                defaultValueTests: {
+                    defaultValue: 90
+                },
+                numberRangeTests: {
+                    minimum: 1,
+                    maximum: 100
+                }
+            }
+        ]
+    );
+
+    schemaValidationUtil.generateSchemaBasicTests(
+        (decl) => validateMinimal(decl),
+        {
+            class: 'Controls',
             runtime: {
                 maxHeapSize: 1500
             },

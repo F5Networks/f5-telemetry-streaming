@@ -52,6 +52,10 @@ Controls
         - -
         - "Controls"
         - Telemetry Streaming Controls class
+      * - **cpuMonitor** (*Controls_cpuMonitor*)
+        - -
+        - -
+        - CPU Monitor defers System Poller cycles while the device CPU is saturated (or Telemetry Streaming's own process is starved for CPU), so Telemetry Streaming does not add iControl REST load to a busy control plane. Event Listener and data processing are not affected. Disabled by default.
       * - **debug** (*boolean*)
         - false
         - true, false
@@ -80,6 +84,62 @@ Controls
         - -
         - -
         - Runtime Configuration Options (V8). Allows to tune the V8 configuration. EXPERIMENTAL!
+
+Controls_cpuMonitor
+-------------------
+
+Controls cpuMonitor possible properties
+
+**Properties:**
+
+.. list-table::
+      :widths: 20 15 15 50
+      :header-rows: 1
+
+      * - Name (Type)
+        - Default
+        - Values
+        - Description
+      * - **checkInterval** (*integer*)
+        - 5
+        - [1, 60]
+        - Number of seconds between CPU usage checks. Defaults to 5 sec.
+      * - **deferInterval** (*integer*)
+        - 60
+        - [10, 3600]
+        - Number of seconds to defer a System Poller cycle while CPU usage is above threshold. Defaults to 60 sec.
+      * - **enabled** (*boolean*)
+        - false
+        - true, false
+        - Enables CPU Monitor. Defaults to false.
+      * - **eventLoopLagThreshold** (*integer*)
+        - 1000
+        - [0, 60000]
+        - How late (in ms.) the CPU Monitor's own timer may fire before Telemetry Streaming's process is considered starved for CPU. 0 disables this signal. Defaults to 1000 ms.
+      * - **excludeCores** (*array<integer>*)
+        - 
+        - [0, infinity]
+        - Indexes of CPU cores to ignore when computing host CPU usage (for example, cores dedicated to TMM). Defaults to an empty list (whole-system CPU usage).
+      * - **hostCpuThresholdPercent** (*integer*)
+        - 85
+        - [0, 100]
+        - Host CPU usage (computed from /proc/stat over the cores not listed in "excludeCores") above which System Poller cycles are deferred. 0 disables this signal. Defaults to 85%.
+      * - **logLevel** (*logLevel*)
+        - "debug"
+        - -
+        - Logging Level to use to log information about CPU usage. Defaults to "debug"
+      * - **maxDeferrals** (*integer*)
+        - 5
+        - [0, 100]
+        - Number of times a System Poller cycle may be deferred before stats are collected anyway. 0 disables deferral. Defaults to 5.
+      * - **sustainedChecks** (*integer*)
+        - 3
+        - [1, 60]
+        - Number of consecutive checks above (or below) threshold required to change the CPU usage state. Defaults to 3.
+      * - **thresholdReleasePercent** (*integer*)
+        - 90
+        - [1, 100]
+        - Once CPU usage is above threshold, System Poller cycles are deferred until every signal is below threshold * "thresholdReleasePercent". Defaults to 90%.
 
 Controls_memoryMonitor
 ----------------------

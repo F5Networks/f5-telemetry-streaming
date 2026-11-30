@@ -24,6 +24,7 @@ const configUtil = require('../utils/config');
 const miscUtil = require('../utils/misc');
 const rmUtil = require('./utils');
 
+const CpuMonitor = require('./cpuMonitor');
 const MemoryMonitor = require('./memoryMonitor');
 const psBuilder = require('./processingState');
 const Service = require('../utils/service');
@@ -33,6 +34,7 @@ const Service = require('../utils/service');
  *
  * @typedef {import('../appEvents').ApplicationEvents} ApplicationEvents
  * @typedef {import('../utils/config').Configuration} Configuration
+ * @typedef {import('./cpuMonitor').CpuCheckStatus} CpuCheckStatus
  * @typedef {import('./memoryMonitor').MemoryCheckStatus} MemoryCheckStatus
  * @typedef {import('./processingState').ProcessingState} ProcessingState
  */
@@ -48,12 +50,37 @@ const EE_NAMESPACE = 'resmon';
  * instance will restore its configuration when destroy -> start/restart happened
  *
  * @fires config.applied
+ * @fires cpuGate
  * @fires pstate
  */
 class ResourceMonitorService extends Service {
     constructor() {
         super();
+        this._cpuMonitorState = initialCpuMonitorState();
         this._memoryMonitorState = initialMemoryMonitorState();
+    }
+
+    /** @returns {boolean} true if CPU Monitor is running */
+    get isCpuMonitorActive() {
+        const cpuMonitor = this._cpuMonitorState.instance;
+        return !!cpuMonitor && cpuMonitor.isRunning();
+    }
+
+    /** @returns {CpuMonitorLiveConfig} CPU Monitor config */
+    get cpuMonitorConfig() {
+        const cpuState = this._cpuMonitorState;
+        return {
+            config: cpuState.config,
+            deferInterval: cpuState.deferInterval,
+            enabled: cpuState.enabled,
+            logLevel: cpuState.logLevel,
+            maxDeferrals: cpuState.maxDeferrals
+        };
+    }
+
+    /** @returns {CpuCheckStatus | null} most recent data about CPU usage */
+    get cpuState() {
+        return miscUtil.deepCopy(this._cpuMonitorState.recentUsage);
     }
 
     /** @returns {boolean} true if Memory Monitor is running */
@@ -109,6 +136,7 @@ class ResourceMonitorService extends Service {
                 resolve();
             }
         }))
+            .then(() => startCpuMonitor.call(this))
             // emit only once on cold start (application start)
             .then(() => info.coldStart && this.ee.safeEmitAsync(
                 'pstate',
@@ -127,7 +155,8 @@ class ResourceMonitorService extends Service {
         const memState = this._memoryMonitorState;
         let stopRet;
 
-        return Promise.resolve()
+        return stopCpuMonitor.call(this, info)
+            .catch((error) => this.logger.exception('Uncaught error on attempt to stop CPU Monitor:', error))
             .then(() => {
                 const memMon = memState.instance;
                 if (memMon === null) {
@@ -182,6 +211,7 @@ class ResourceMonitorService extends Service {
 
         return super.destroy()
             .then((ret) => {
+                this._cpuMonitorState = initialCpuMonitorState();
                 this._memoryMonitorState = initialMemoryMonitorState();
 
                 // all listeners notified already, safe to remove
@@ -193,6 +223,8 @@ class ResourceMonitorService extends Service {
                 this.ee.removeAllListeners(APP_THRESHOLDS.MEMORY.STATE.NOT_OK);
                 this.ee.removeAllListeners(APP_THRESHOLDS.MEMORY.STATE.OK);
                 this.ee.removeAllListeners('pstate.destroy');
+                this.ee.removeAllListeners(APP_THRESHOLDS.CPU.STATE.NOT_OK);
+                this.ee.removeAllListeners(APP_THRESHOLDS.CPU.STATE.OK);
 
                 this.logger.warning('Destroyed! Data processing enabled!');
 
@@ -207,6 +239,7 @@ class ResourceMonitorService extends Service {
 
         this._offMyEvents = appEvents.register(this.ee, EE_NAMESPACE, [
             { 'config.applied': 'config.applied' },
+            { cpuGate: 'cpuGate' },
             { pstate: 'pstate' }
         ]);
     }
@@ -215,6 +248,167 @@ class ResourceMonitorService extends Service {
     isProcessingEnabled() {
         const recentUsage = this._memoryMonitorState.recentUsage;
         return recentUsage === null || recentUsage.thresholdStatus === APP_THRESHOLDS.MEMORY.STATE.OK;
+    }
+}
+
+/** @returns {object} initial CPU Monitor state */
+function initialCpuMonitorState() {
+    return {
+        config: {},
+        deferInterval: APP_THRESHOLDS.CPU.DEFAULT_DEFER_INTERVAL,
+        enabled: false,
+        instance: null,
+        logLevel: APP_THRESHOLDS.CPU.DEFAULT_LOG_LEVEL,
+        maxDeferrals: APP_THRESHOLDS.CPU.DEFAULT_MAX_DEFERRALS,
+        recentUsage: null
+    };
+}
+
+/**
+ * Build read-only handle for System Poller. Keeps pollers decoupled from the monitor.
+ *
+ * @this ResourceMonitorService
+ *
+ * @param {object} cpuState - CPU Monitor state
+ *
+ * @returns {CpuGate} CPU gate
+ */
+function buildCpuGate(cpuState) {
+    return Object.freeze({
+        // recent usage is erased when CPU Monitor stopped - a stale gate never blocks pollers
+        allowed: () => cpuState.recentUsage === null
+            || cpuState.recentUsage.thresholdStatus === APP_THRESHOLDS.CPU.STATE.OK,
+        deferInterval: cpuState.deferInterval,
+        maxDeferrals: cpuState.maxDeferrals,
+        reason: () => (cpuState.recentUsage
+            ? `hostCpu=${rmUtil.formatFloat(cpuState.recentUsage.usage.hostCpu, 2)}%, `
+                + `eventLoopLag=${cpuState.recentUsage.usage.eventLoopLag}ms`
+            : 'no data')
+    });
+}
+
+/**
+ * @this ResourceMonitorService
+ *
+ * @param {CpuCheckStatus} checkStatus
+ */
+function cpuMonitorCb(checkStatus) {
+    const cpuState = this._cpuMonitorState;
+    if (cpuState.instance === null) {
+        return;
+    }
+
+    const prevStatus = cpuState.recentUsage;
+    const eventName = (!prevStatus || prevStatus.thresholdStatus !== checkStatus.thresholdStatus)
+        ? checkStatus.thresholdStatus
+        : '';
+
+    cpuState.recentUsage = checkStatus;
+
+    const logLevel = eventName
+        ? (checkStatus.thresholdStatus === APP_THRESHOLDS.CPU.STATE.NOT_OK ? 'warning' : 'info')
+        : cpuState.logLevel;
+
+    if (this.logger.isLevelAllowed(logLevel)) {
+        const usage = checkStatus.usage;
+        this.logger[logLevel](
+            `CPU_USAGE: (hostCpu=${rmUtil.formatFloat(usage.hostCpu, 2)}, eventLoopLag=${usage.eventLoopLag}, `
+            + `processCpu=${rmUtil.formatFloat(usage.processCpu, 2)}), STATUS = ${checkStatus.thresholdStatus}`
+        );
+    }
+
+    if (eventName) {
+        this.ee.safeEmit(eventName, checkStatus);
+    }
+}
+
+/**
+ * @this ResourceMonitorService
+ *
+ * @returns {Promise} resolved once CPU Monitor started (if enabled) and CPU gate published
+ */
+function startCpuMonitor() {
+    const cpuState = this._cpuMonitorState;
+    if (cpuState.instance) {
+        return Promise.reject(new ServiceError('_cpuMonitorState.instance exists already!'));
+    }
+    if (!cpuState.enabled) {
+        cpuState.recentUsage = null;
+        this.logger.debug('_onStart: CPU Monitor disabled!');
+        // no gate - System Poller behaves as usual
+        return this.ee.safeEmitAsync('cpuGate', null);
+    }
+
+    this.logger.debug('_onStart: CPU Monitor enabled, starting...');
+    cpuState.recentUsage = null;
+    cpuState.instance = new CpuMonitor(
+        cpuMonitorCb.bind(this),
+        Object.assign(miscUtil.deepCopy(cpuState.config), {
+            logger: this.logger.getChild('cpuMonitor')
+        })
+    );
+    return cpuState.instance.start()
+        .then(() => this.ee.safeEmitAsync('cpuGate', buildCpuGate.call(this, cpuState)));
+}
+
+/**
+ * @this ResourceMonitorService
+ *
+ * @param {object} info - additional info
+ * @param {boolean} info.destroy - true if the service was stopped due calling `.destroy()`.
+ *
+ * @returns {Promise} resolved once CPU Monitor stopped and CPU gate removed
+ */
+function stopCpuMonitor(info) {
+    const cpuState = this._cpuMonitorState;
+    const cpuMon = cpuState.instance;
+
+    cpuState.instance = null;
+    cpuState.recentUsage = null;
+
+    if (cpuMon === null) {
+        return Promise.resolve();
+    }
+    this.logger.debug(info.destroy ? 'Destroying CPU Monitor.' : 'Stopping CPU Monitor.');
+    return (info.destroy ? cpuMon.destroy() : cpuMon.stop())
+        .then(() => this.ee.safeEmitAsync('cpuGate', null));
+}
+
+/**
+ * Create a CPU Monitor configuration
+ *
+ * @this ResourceMonitorService
+ *
+ * @param {Configuration} config
+ */
+function updateCpuMonitorConfig(config) {
+    const C = APP_THRESHOLDS.CPU;
+    const cpuState = this._cpuMonitorState;
+    const cpuConfig = configUtil.getTelemetryControls(config).cpuMonitor || {};
+
+    const nonNegInt = (val, dflt) => ((Number.isSafeInteger(val) && val >= 0) ? val : dflt);
+    const posInt = (val, dflt) => ((Number.isSafeInteger(val) && val > 0) ? val : dflt);
+
+    cpuState.enabled = cpuConfig.enabled === true && configUtil.hasEnabledComponents(config);
+    cpuState.config = {
+        checkInterval: posInt(cpuConfig.checkInterval, C.DEFAULT_CHECK_INTERVAL),
+        eventLoopLagThreshold: nonNegInt(cpuConfig.eventLoopLagThreshold, C.DEFAULT_EVENT_LOOP_LAG),
+        excludeCores: Array.isArray(cpuConfig.excludeCores)
+            ? cpuConfig.excludeCores.filter((core) => Number.isSafeInteger(core) && core >= 0)
+            : [],
+        hostCpuThreshold: nonNegInt(cpuConfig.hostCpuThresholdPercent, C.DEFAULT_HOST_CPU_PERCENT),
+        releasePercent: posInt(cpuConfig.thresholdReleasePercent, C.DEFAULT_RELEASE_PERCENT),
+        sustainedChecks: posInt(cpuConfig.sustainedChecks, C.DEFAULT_SUSTAINED_CHECKS)
+    };
+    cpuState.deferInterval = posInt(cpuConfig.deferInterval, C.DEFAULT_DEFER_INTERVAL);
+    cpuState.maxDeferrals = nonNegInt(cpuConfig.maxDeferrals, C.DEFAULT_MAX_DEFERRALS);
+    cpuState.logLevel = typeof cpuConfig.logLevel === 'string' ? cpuConfig.logLevel : C.DEFAULT_LOG_LEVEL;
+
+    if (cpuState.enabled
+        && cpuState.config.hostCpuThreshold === 0
+        && cpuState.config.eventLoopLagThreshold === 0) {
+        this.logger.warning('Disabling CPU Monitor: both "hostCpuThresholdPercent" and "eventLoopLagThreshold" are 0.');
+        cpuState.enabled = false;
     }
 }
 
@@ -398,6 +592,8 @@ function setConfig(config) {
     let needRestart = false;
 
     updateMemoryMonitorConfig.call(this, config);
+    updateCpuMonitorConfig.call(this, config);
+    const cpuState = this._cpuMonitorState;
     const memState = this._memoryMonitorState;
 
     if (memState.enabled) {
@@ -408,6 +604,14 @@ function setConfig(config) {
         needRestart = true;
     }
 
+    if (cpuState.enabled) {
+        needRestart = true;
+        this.logger.info(`CPU Monitor will be restarted to apply new settings: ${JSON.stringify(cpuState.config)}.`);
+    } else if (cpuState.instance) {
+        this.logger.warning('Stopping CPU Monitor!');
+        needRestart = true;
+    }
+
     // restart the service, if more sub-services added in future then this line should be
     // upated to restart only updated instances
     return Promise.resolve(needRestart && this.restart());
@@ -415,6 +619,27 @@ function setConfig(config) {
 
 module.exports = ResourceMonitorService;
 
+/**
+ * @typedef CpuGate
+ * @type {Object}
+ * @property {function(): boolean} allowed - true when System Poller may collect stats now
+ * @property {number} deferInterval - number of seconds to defer a polling cycle
+ * @property {number} maxDeferrals - number of deferrals per cycle, then System Poller collects anyway
+ * @property {function(): string} reason - most recent CPU usage, for logging
+ */
+/**
+ * @typedef CpuMonitorLiveConfig
+ * @type {Object}
+ * @property {object} config - CPU Monitor config
+ * @property {number} deferInterval - number of seconds to defer a polling cycle
+ * @property {boolean} enabled - true if CPU Monitor enabled
+ * @property {string} logLevel - log level for CPU usage messages
+ * @property {number} maxDeferrals - number of deferrals per cycle
+ */
+/**
+ * @event cpuGate
+ * @param {CpuGate | null} gate - CPU gate or null when CPU Monitor disabled
+ */
 /**
  * @typedef MemoryMontorLiveConfig
  * @type {Object}

@@ -1542,4 +1542,211 @@ describe('Resource Monitor / Resource Monitor', () => {
                 });
         });
     });
+
+    describe('CPU Monitor', () => {
+        let busyPct;
+        let cpuEvents;
+        let gates;
+        let jiffies;
+
+        function declaration(cpuMonitor, withComponents = true) {
+            const decl = {
+                class: 'Telemetry',
+                controls: {
+                    class: 'Controls',
+                    logLevel: 'debug'
+                }
+            };
+            if (withComponents) {
+                decl.listener = { class: 'Telemetry_Listener' };
+            }
+            if (cpuMonitor) {
+                decl.controls.cpuMonitor = cpuMonitor;
+            }
+            return decl;
+        }
+
+        function forwardChecks(numOfChecks) {
+            return clock.clockForward(5000, { promisify: true, delay: 1, repeat: numOfChecks });
+        }
+
+        function lastGate() {
+            return gates[gates.length - 1];
+        }
+
+        beforeEach(() => {
+            clock = stubs.clock();
+            busyPct = 0;
+            cpuEvents = { notOk: [], ok: [] };
+            gates = [];
+            jiffies = { busy: 0, idle: 0 };
+
+            appEvents.on('resmon.cpuGate', (gate) => gates.push(gate));
+            resourceMonitor.ee.on(APP_THRESHOLDS.CPU.STATE.NOT_OK, (stats) => cpuEvents.notOk.push(stats));
+            resourceMonitor.ee.on(APP_THRESHOLDS.CPU.STATE.OK, (stats) => cpuEvents.ok.push(stats));
+
+            // every read moves host's counters by 100 jiffies, `busyPct` of them busy
+            coreStub.utilMisc.fs.promise.readFileSync.withArgs('/proc/stat').callsFake(() => {
+                jiffies.busy += busyPct;
+                jiffies.idle += 100 - busyPct;
+                return `cpu  ${jiffies.busy} 0 0 ${jiffies.idle} 0 0 0 0 0 0\ncpu0 ${jiffies.busy} 0 0 ${jiffies.idle} 0 0 0 0 0 0\n`;
+            });
+        });
+
+        it('should publish no gate when CPU Monitor not configured', async () => {
+            await processDeclaration(declaration());
+
+            assert.isTrue(resourceMonitor.isRunning());
+            assert.isFalse(resourceMonitor.isCpuMonitorActive);
+            assert.isNull(resourceMonitor.cpuState);
+            assert.isFalse(resourceMonitor.cpuMonitorConfig.enabled);
+            assert.isAbove(gates.length, 0);
+            assert.isNull(lastGate());
+        });
+
+        it('should publish no gate when CPU Monitor disabled', async () => {
+            await processDeclaration(declaration({ enabled: false, hostCpuThresholdPercent: 1 }));
+
+            assert.isFalse(resourceMonitor.isCpuMonitorActive);
+            assert.isFalse(resourceMonitor.cpuMonitorConfig.enabled);
+            assert.isNull(lastGate());
+        });
+
+        it('should start CPU Monitor with default settings and publish gate', async () => {
+            await processDeclaration(declaration({ enabled: true }));
+
+            assert.isTrue(resourceMonitor.isCpuMonitorActive);
+            assert.deepStrictEqual(resourceMonitor.cpuMonitorConfig, {
+                config: {
+                    checkInterval: 5,
+                    eventLoopLagThreshold: 1000,
+                    excludeCores: [],
+                    hostCpuThreshold: 85,
+                    releasePercent: 90,
+                    sustainedChecks: 3
+                },
+                deferInterval: 60,
+                enabled: true,
+                logLevel: 'debug',
+                maxDeferrals: 5
+            });
+
+            const gate = lastGate();
+            assert.isObject(gate);
+            assert.isFrozen(gate);
+            assert.deepStrictEqual(gate.deferInterval, 60);
+            assert.deepStrictEqual(gate.maxDeferrals, 5);
+            assert.isTrue(gate.allowed());
+            assert.includeMatch(coreStub.logger.messages.info, /CPU threshold: 85% \(excluded cores: \[\]\)/);
+        });
+
+        it('should apply non-default settings', async () => {
+            await processDeclaration(declaration({
+                enabled: true,
+                checkInterval: 10,
+                deferInterval: 120,
+                eventLoopLagThreshold: 0,
+                excludeCores: [0, 2],
+                hostCpuThresholdPercent: 70,
+                logLevel: 'info',
+                maxDeferrals: 0,
+                sustainedChecks: 1,
+                thresholdReleasePercent: 50
+            }));
+
+            assert.deepStrictEqual(resourceMonitor.cpuMonitorConfig, {
+                config: {
+                    checkInterval: 10,
+                    eventLoopLagThreshold: 0,
+                    excludeCores: [0, 2],
+                    hostCpuThreshold: 70,
+                    releasePercent: 50,
+                    sustainedChecks: 1
+                },
+                deferInterval: 120,
+                enabled: true,
+                logLevel: 'info',
+                maxDeferrals: 0
+            });
+            assert.deepStrictEqual(lastGate().deferInterval, 120);
+            assert.deepStrictEqual(lastGate().maxDeferrals, 0);
+        });
+
+        it('should close gate while CPU usage is above threshold and open it once released', async () => {
+            await processDeclaration(declaration({ enabled: true, eventLoopLagThreshold: 0 }));
+            const gate = lastGate();
+            assert.isTrue(gate.allowed());
+            assert.lengthOf(cpuEvents.notOk, 0);
+            coreStub.logger.removeAllMessages();
+
+            busyPct = 100;
+            await forwardChecks(4);
+
+            assert.lengthOf(cpuEvents.notOk, 1);
+            assert.isFalse(gate.allowed());
+            assert.strictEqual(lastGate(), gate, 'should not publish new gate on state change');
+            assert.match(gate.reason(), /hostCpu=100.00%, eventLoopLag=\d+ms/);
+            assert.deepStrictEqual(resourceMonitor.cpuState.thresholdStatus, APP_THRESHOLDS.CPU.STATE.NOT_OK);
+            assert.includeMatch(
+                coreStub.logger.messages.warning,
+                /CPU_USAGE: \(hostCpu=100.00, eventLoopLag=\d+, processCpu=[\d.]+\), STATUS = CPU_USAGE_ABOVE_THRESHOLD/
+            );
+            assert.isTrue(resourceMonitor.isProcessingEnabled(), 'should not affect data processing');
+
+            const okEvents = cpuEvents.ok.length;
+            busyPct = 10;
+            await forwardChecks(4);
+
+            assert.lengthOf(cpuEvents.ok, okEvents + 1);
+            assert.isTrue(gate.allowed());
+            assert.includeMatch(coreStub.logger.messages.info, /STATUS = CPU_USAGE_BELOW_THRESHOLD/);
+        });
+
+        it('should remove gate when CPU Monitor disabled by new declaration', async () => {
+            await processDeclaration(declaration({ enabled: true, eventLoopLagThreshold: 0, sustainedChecks: 1 }));
+            const gate = lastGate();
+
+            busyPct = 100;
+            await forwardChecks(2);
+            assert.isFalse(gate.allowed());
+
+            await processDeclaration(declaration());
+
+            assert.isFalse(resourceMonitor.isCpuMonitorActive);
+            assert.isNull(lastGate());
+            assert.isNull(resourceMonitor.cpuState);
+            assert.isTrue(gate.allowed(), 'stale gate should not block pollers');
+        });
+
+        it('should disable CPU Monitor when both signals are disabled', async () => {
+            await processDeclaration(declaration({
+                enabled: true,
+                eventLoopLagThreshold: 0,
+                hostCpuThresholdPercent: 0
+            }));
+
+            assert.isFalse(resourceMonitor.isCpuMonitorActive);
+            assert.isFalse(resourceMonitor.cpuMonitorConfig.enabled);
+            assert.isNull(lastGate());
+            assert.includeMatch(coreStub.logger.messages.warning, /Disabling CPU Monitor: both/);
+        });
+
+        it('should not start CPU Monitor when there are no active components', async () => {
+            await processDeclaration(declaration({ enabled: true }, false));
+
+            assert.isFalse(resourceMonitor.isCpuMonitorActive);
+            assert.isFalse(resourceMonitor.cpuMonitorConfig.enabled);
+            assert.notOk(lastGate());
+        });
+
+        it('should remove gate on destroy', async () => {
+            await processDeclaration(declaration({ enabled: true }));
+            assert.isObject(lastGate());
+
+            await resourceMonitor.destroy();
+
+            assert.isFalse(resourceMonitor.isCpuMonitorActive);
+            assert.isNull(lastGate());
+        });
+    });
 });

@@ -24,4 +24,5 @@ Using F5 BIG-IP Telemetry Streaming Index
    customizing-data
    advanced-options
    memory-monitor
+   cpu-monitor
    deleting-ts-config

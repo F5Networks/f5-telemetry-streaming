@@ -34,6 +34,7 @@ const { withResolvers } = require('../utils/promise');
  * @module systemPoller/poller
  *
  * @typedef {import('./collector').CollectionResults} CollectedStats
+ * @typedef {import('../resourceMonitor').CpuGate} CpuGate
  * @typedef {import('../logger').Logger} Logger
  * @typedef {import('./index').ManagerProxy} ManagerProxy
  * @typedef {import('../utils/config').SystemPollerComponent} SystemPollerComponent
@@ -111,8 +112,11 @@ const STATES = {
     WAITING: {
         allowTermination: true,
         next: 'COLLECT',
-        onRun() {
-            return waitTillExecDate.call(this);
+        async onRun() {
+            if (!(await waitTillExecDate.call(this))) {
+                return false;
+            }
+            return deferWhileCpuBusy.call(this);
         },
         onSuccess() {
             this.logger.debug('Starting polling cycle');
@@ -449,6 +453,57 @@ async function getDefaultStatsCollector(config) {
     );
 }
 
+/**
+ * Defer the polling cycle while CPU usage is high (CPU gate closed).
+ *
+ * Bounded by `maxDeferrals`, so a device busy for hours still reports data.
+ * The gate is re-read after every deferral, so once it is removed (CPU Monitor disabled) or opens,
+ * no further deferrals happen. One-pass pollers (REST API, pull consumers) are never deferred.
+ * A deferral moves `execDate`, so the next cycle is scheduled from the deferred date (no catch-up burst).
+ *
+ * @this {Internals}
+ *
+ * @returns {boolean} true when ready to collect stats, false when terminated while deferred
+ */
+async function deferWhileCpuBusy() {
+    if (this.poller.onePassOnly) {
+        return true;
+    }
+
+    let deferrals = 0;
+    let gate = getCpuGate.call(this);
+
+    while (gate && deferrals < gate.maxDeferrals && !gate.allowed()) {
+        deferrals += 1;
+        this.storage.stats.cyclesDeferred += 1;
+        this.logger.warning(`CPU usage above threshold (${gate.reason()}). `
+            + `Deferring polling cycle by ${gate.deferInterval} s. (${deferrals}/${gate.maxDeferrals}).`);
+
+        this.state.execDate = Date.now() + gate.deferInterval * 1000;
+        if (!(await waitTillExecDate.call(this))) {
+            return false;
+        }
+        gate = getCpuGate.call(this);
+    }
+
+    if (deferrals > 0 && gate && !gate.allowed()) {
+        this.storage.stats.cyclesForced += 1;
+        this.logger.warning(`CPU usage still above threshold after ${deferrals} deferral(s) (${gate.reason()}). Collecting stats anyway.`);
+    }
+    return true;
+}
+
+/**
+ * @this {Internals}
+ *
+ * @returns {CpuGate | null} CPU gate or null when CPU Monitor disabled
+ */
+function getCpuGate() {
+    return typeof this.manager.getCpuGate === 'function'
+        ? this.manager.getCpuGate()
+        : null;
+}
+
 /** @returns {number} number of seconds spent to complete current polling cycle */
 function getDuration() {
     if (this.state.endTimestamp && this.state.startTimestamp) {
@@ -549,6 +604,8 @@ function initStorageData() {
         stats: {
             cycles: 0,
             cyclesCompleted: 0,
+            cyclesDeferred: 0, // number of deferrals due high CPU usage
+            cyclesForced: 0, // number of cycles collected anyway after max number of deferrals
             statsCollected: 0,
             statsProcessed: 0
         }

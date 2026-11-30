@@ -62,6 +62,95 @@
                             "ring"
                         ]
                     },
+                    "cpuMonitor": {
+                        "title": "CPU Monitor configuration options",
+                        "description": "CPU Monitor defers System Poller cycles while the device CPU is saturated (or Telemetry Streaming's own process is starved for CPU), so Telemetry Streaming does not add iControl REST load to a busy control plane. Event Listener and data processing are not affected. Disabled by default.",
+                        "type": "object",
+                        "properties": {
+                            "enabled": {
+                                "title": "Enable CPU Monitor",
+                                "description": "Enables CPU Monitor. Defaults to false.",
+                                "type": "boolean",
+                                "default": false
+                            },
+                            "checkInterval": {
+                                "title": "Check Interval (in sec.)",
+                                "description": "Number of seconds between CPU usage checks. Defaults to 5 sec.",
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 60,
+                                "default": 5
+                            },
+                            "deferInterval": {
+                                "title": "Defer Interval (in sec.)",
+                                "description": "Number of seconds to defer a System Poller cycle while CPU usage is above threshold. Defaults to 60 sec.",
+                                "type": "integer",
+                                "minimum": 10,
+                                "maximum": 3600,
+                                "default": 60
+                            },
+                            "eventLoopLagThreshold": {
+                                "title": "Event Loop Lag Threshold (in ms.)",
+                                "description": "How late (in ms.) the CPU Monitor's own timer may fire before Telemetry Streaming's process is considered starved for CPU. 0 disables this signal. Defaults to 1000 ms.",
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 60000,
+                                "default": 1000
+                            },
+                            "excludeCores": {
+                                "title": "CPU Cores to Exclude",
+                                "description": "Indexes of CPU cores to ignore when computing host CPU usage (for example, cores dedicated to TMM). Defaults to an empty list (whole-system CPU usage).",
+                                "type": "array",
+                                "uniqueItems": true,
+                                "items": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                },
+                                "default": []
+                            },
+                            "hostCpuThresholdPercent": {
+                                "title": "Host CPU Usage Threshold (in %)",
+                                "description": "Host CPU usage (computed from /proc/stat over the cores not listed in \"excludeCores\") above which System Poller cycles are deferred. 0 disables this signal. Defaults to 85%.",
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 100,
+                                "default": 85
+                            },
+                            "logLevel": {
+                                "title": "Logging Level",
+                                "description": "Logging Level to use to log information about CPU usage. Defaults to \"debug\"",
+                                "default": "debug",
+                                "allOf": [
+                                    { "$ref": "#/allOf/0/then/properties/logLevel" }
+                                ]
+                            },
+                            "maxDeferrals": {
+                                "title": "Maximum Number of Deferrals",
+                                "description": "Number of times a System Poller cycle may be deferred before stats are collected anyway. 0 disables deferral. Defaults to 5.",
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 100,
+                                "default": 5
+                            },
+                            "sustainedChecks": {
+                                "title": "Sustained Checks",
+                                "description": "Number of consecutive checks above (or below) threshold required to change the CPU usage state. Defaults to 3.",
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 60,
+                                "default": 3
+                            },
+                            "thresholdReleasePercent": {
+                                "title": "CPU Usage Threshold Release (Percentage of Threshold)",
+                                "description": "Once CPU usage is above threshold, System Poller cycles are deferred until every signal is below threshold * \"thresholdReleasePercent\". Defaults to 90%.",
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 100,
+                                "default": 90
+                            }
+                        },
+                        "additionalProperties": false
+                    },
                     "memoryMonitor": {
                         "title": "Memory Monitor configuration options",
                         "description": "Memory Monitor configuration options allow configuring thresholds for various parameters to help Telemetry Streaming avoid extreme conditions like Out-Of-Memory.",

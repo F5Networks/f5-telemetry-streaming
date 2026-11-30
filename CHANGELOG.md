@@ -3,6 +3,7 @@ Changes to this project are documented in this file. More detail and links can b
 
 ## 1.Y.Z
 ### Added
+- CPU Monitor (`controls.cpuMonitor`, disabled by default): defers System Poller cycles while host CPU usage or restnoded event loop lag stays above threshold; never defers more than `maxDeferrals` times per cycle. Event Listener and data processing are not affected. System Poller stats include new `cyclesDeferred` and `cyclesForced` counters
 ### Fixed
 ### Changed
 ### Removed

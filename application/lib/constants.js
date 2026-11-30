@@ -60,6 +60,27 @@ module.exports = {
     },
     APP_NAME: 'Telemetry Streaming',
     APP_THRESHOLDS: {
+        CPU: {
+            // default check interval in seconds
+            DEFAULT_CHECK_INTERVAL: 5,
+            // default number of seconds to defer a System Poller cycle while CPU usage is high
+            DEFAULT_DEFER_INTERVAL: 60,
+            // default event loop lag threshold in ms. (0 = signal disabled)
+            DEFAULT_EVENT_LOOP_LAG: 1000,
+            // default host CPU threshold in % (0 = signal disabled)
+            DEFAULT_HOST_CPU_PERCENT: 85,
+            DEFAULT_LOG_LEVEL: 'debug',
+            // default number of deferrals per cycle, then System Poller collects anyway
+            DEFAULT_MAX_DEFERRALS: 5,
+            // release the alert below threshold * 90% to avoid flapping
+            DEFAULT_RELEASE_PERCENT: 90,
+            // default number of consecutive checks required to flip the state
+            DEFAULT_SUSTAINED_CHECKS: 3,
+            STATE: {
+                OK: 'CPU_USAGE_BELOW_THRESHOLD',
+                NOT_OK: 'CPU_USAGE_ABOVE_THRESHOLD'
+            }
+        },
         MEMORY: {
             ARGRESSIVE_CHECK_INTERVALS: [
                 { usage: 50, interval: 0.5 },
