@@ -44,6 +44,20 @@ describe('Constants', () => {
             },
             APP_NAME: 'Telemetry Streaming',
             APP_THRESHOLDS: {
+                CPU: {
+                    DEFAULT_CHECK_INTERVAL: 5,
+                    DEFAULT_DEFER_INTERVAL: 60,
+                    DEFAULT_EVENT_LOOP_LAG: 1000,
+                    DEFAULT_HOST_CPU_PERCENT: 85,
+                    DEFAULT_LOG_LEVEL: 'debug',
+                    DEFAULT_MAX_DEFERRALS: 5,
+                    DEFAULT_RELEASE_PERCENT: 90,
+                    DEFAULT_SUSTAINED_CHECKS: 3,
+                    STATE: {
+                        OK: 'CPU_USAGE_BELOW_THRESHOLD',
+                        NOT_OK: 'CPU_USAGE_ABOVE_THRESHOLD'
+                    }
+                },
                 MEMORY: {
                     ARGRESSIVE_CHECK_INTERVALS: [
                         { usage: 50, interval: 0.5 },

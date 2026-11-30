@@ -118,6 +118,7 @@ describe('System Poller / Poller ', () => {
                 config: null,
                 decrypted: false
             },
+            cpuGate: null,
             proxy: {},
             reports: []
         };
@@ -126,6 +127,9 @@ describe('System Poller / Poller ', () => {
                 value: sinon.stub()
             },
             getConfig: {
+                value: sinon.stub()
+            },
+            getCpuGate: {
                 value: sinon.stub()
             },
             reportCallback: {
@@ -157,6 +161,7 @@ describe('System Poller / Poller ', () => {
             }
             return testUtil.deepCopy(proxy.config.config);
         });
+        proxy.proxy.getCpuGate.callsFake(() => proxy.cpuGate);
         proxy.proxy.reportCallback.callsFake((error, poller, report) => {
             proxy.reports.push({ error, poller, report });
         });
@@ -597,6 +602,8 @@ describe('System Poller / Poller ', () => {
                         assert.deepStrictEqual(info.state.stats, {
                             cycles: 1,
                             cyclesCompleted: 1,
+                            cyclesDeferred: 0,
+                            cyclesForced: 0,
                             statsCollected: 1,
                             statsProcessed: 1
                         });
@@ -613,6 +620,8 @@ describe('System Poller / Poller ', () => {
                         assert.deepStrictEqual(info.state.stats, {
                             cycles: 1,
                             cyclesCompleted: 1,
+                            cyclesDeferred: 0,
+                            cyclesForced: 0,
                             statsCollected: 1,
                             statsProcessed: 1
                         }, 'should not run more than once');
@@ -1345,5 +1354,202 @@ describe('System Poller / Poller ', () => {
                 });
             }
         ));
+    });
+
+    describe('CPU gate', () => {
+        const deferInterval = 60;
+        const pollingInterval = 60;
+        let gateState;
+        let startTime;
+
+        function makeGate(maxDeferrals = 3) {
+            return Object.freeze({
+                allowed: () => gateState.allowed(),
+                deferInterval,
+                maxDeferrals,
+                reason: () => 'hostCpu=99.00%, eventLoopLag=0ms'
+            });
+        }
+
+        function deferralWarnings() {
+            return coreStub.logger.messages.warning.filter((msg) => /Deferring polling cycle/.test(msg));
+        }
+
+        function successfulReports() {
+            return pollerStruct.proxy.reports.filter((r) => !r.error);
+        }
+
+        async function startPoller(onePassOnly = false, gate = makeGate()) {
+            createPollerMock(declaration);
+            fakeClock = stubs.clock({ fakeTimersOpts: Date.now() });
+            pollerStruct = createPoller(onePassOnly);
+            pollerStruct.proxy.cpuGate = gate;
+            // snapshot stats at report time - the clock keeps moving and next cycles may start before assertions
+            pollerStruct.proxy.proxy.reportCallback.callsFake((error, poller, report) => {
+                pollerStruct.proxy.reports.push({
+                    error,
+                    poller,
+                    report,
+                    stats: testUtil.deepCopy(poller.info().state.stats)
+                });
+            });
+
+            startTime = Date.now();
+            await pollerStruct.poller.start();
+            assert.isTrue(pollerStruct.poller.isRunning());
+        }
+
+        beforeEach(async () => {
+            gateState = { allowed: () => false };
+            declaration = helpers.getDeclaration({
+                enable: true,
+                interval: pollingInterval
+            });
+            await processDeclaration(declaration);
+            coreStub.logger.removeAllMessages();
+        });
+
+        afterEach(async () => {
+            await Promise.all([
+                forwardClock(getTimeStep() * 100, () => pollerStruct.poller.isDestroyed()),
+                pollerStruct.poller.destroy()
+            ]);
+        });
+
+        it('should not defer polling cycle when gate is open', async () => {
+            gateState.allowed = () => true;
+            await startPoller();
+
+            await forwardClock(getTimeStep(), () => successfulReports().length >= 1);
+
+            const stats = successfulReports()[0].stats;
+            assert.deepStrictEqual(stats.cyclesDeferred, 0);
+            assert.deepStrictEqual(stats.cyclesForced, 0);
+            assert.isEmpty(deferralWarnings());
+            assert.isBelow(
+                successfulReports()[0].report.metadata.cycleStart - startTime,
+                (pollingInterval + deferInterval) * 1000
+            );
+        });
+
+        it('should not defer polling cycle when there is no gate (CPU Monitor disabled)', async () => {
+            await startPoller(false, null);
+
+            await forwardClock(getTimeStep(), () => successfulReports().length >= 1);
+
+            const stats = successfulReports()[0].stats;
+            assert.deepStrictEqual(stats.cyclesDeferred, 0);
+            assert.deepStrictEqual(stats.cyclesForced, 0);
+            assert.isEmpty(deferralWarnings());
+        });
+
+        it('should defer polling cycle up to maxDeferrals times and then collect stats anyway', async () => {
+            await startPoller();
+
+            await forwardClock(getTimeStep(), () => successfulReports().length >= 1);
+
+            const stats = successfulReports()[0].stats;
+            assert.deepStrictEqual(stats.cyclesDeferred, 3);
+            assert.deepStrictEqual(stats.cyclesForced, 1);
+            assert.deepStrictEqual(stats.statsCollected, 1);
+            // next cycle may start deferring before assertions, verify the first cycle only
+            [1, 2, 3].forEach((n, idx) => assert.match(
+                deferralWarnings()[idx],
+                new RegExp(`hostCpu=99.00%.*Deferring polling cycle by 60 s. \\(${n}/3\\)`)
+            ));
+            assert.includeMatch(
+                coreStub.logger.messages.warning,
+                /CPU usage still above threshold after 3 deferral\(s\).*Collecting stats anyway/
+            );
+            assert.isAtLeast(
+                successfulReports()[0].report.metadata.cycleStart - startTime,
+                (pollingInterval + 3 * deferInterval) * 1000,
+                'cycle should start after the initial delay plus 3 deferrals'
+            );
+            assert.isEmpty(coreStub.logger.messages.error);
+        });
+
+        it('should schedule next cycle from the deferred date (no catch-up burst)', async () => {
+            // closed for the 1st cycle only
+            gateState.allowed = () => successfulReports().length > 0;
+            await startPoller();
+
+            await forwardClock(getTimeStep(), () => pollerStruct.poller.info().state.history.length >= 2);
+
+            const history = pollerStruct.poller.info().state.history;
+            assert.deepStrictEqual(successfulReports()[0].stats.cyclesForced, 1);
+            // 1st cycle: initial delay + 3 deferrals
+            assert.isAtLeast(history[0].schedule - startTime, (pollingInterval + 3 * deferInterval) * 1000);
+            // 2nd cycle: exactly one polling interval after the deferred date
+            assert.deepStrictEqual(history[1].schedule - history[0].schedule, pollingInterval * 1000);
+            assert.lengthOf(deferralWarnings(), 3, 'should not defer 2nd cycle');
+        });
+
+        it('should stop deferring once gate opens', async () => {
+            // closed for the 1st and 2nd checks (~60s and ~120s after start), open at the 3rd one (~180s)
+            gateState.allowed = () => Date.now() - startTime >= (pollingInterval + 1.5 * deferInterval) * 1000;
+            await startPoller();
+
+            await forwardClock(getTimeStep(), () => successfulReports().length >= 1);
+
+            const stats = successfulReports()[0].stats;
+            assert.deepStrictEqual(stats.cyclesDeferred, 2);
+            assert.deepStrictEqual(stats.cyclesForced, 0);
+            assert.notIncludeMatch(coreStub.logger.messages.warning, /Collecting stats anyway/);
+        });
+
+        it('should stop deferring once gate removed', async () => {
+            await startPoller();
+
+            await forwardClock(getTimeStep(), () => deferralWarnings().length >= 1);
+            pollerStruct.proxy.cpuGate = null;
+
+            await forwardClock(getTimeStep(), () => successfulReports().length >= 1);
+
+            const stats = successfulReports()[0].stats;
+            assert.deepStrictEqual(stats.cyclesDeferred, 1);
+            assert.deepStrictEqual(stats.cyclesForced, 0);
+        });
+
+        it('should never defer when maxDeferrals is 0', async () => {
+            await startPoller(false, makeGate(0));
+
+            await forwardClock(getTimeStep(), () => successfulReports().length >= 1);
+
+            const stats = successfulReports()[0].stats;
+            assert.deepStrictEqual(stats.cyclesDeferred, 0);
+            assert.deepStrictEqual(stats.cyclesForced, 0);
+            assert.isEmpty(deferralWarnings());
+        });
+
+        it('should never defer one-pass-only polling cycle', async () => {
+            await startPoller(true);
+
+            await forwardClock(getTimeStep(), () => successfulReports().length >= 1);
+
+            const stats = successfulReports()[0].stats;
+            assert.deepStrictEqual(stats.cyclesDeferred, 0);
+            assert.deepStrictEqual(stats.cyclesForced, 0);
+            assert.isEmpty(deferralWarnings());
+            assert.deepStrictEqual(pollerStruct.proxy.proxy.getCpuGate.callCount, 0);
+        });
+
+        it('should be able to stop poller while polling cycle deferred', async () => {
+            await startPoller();
+
+            await forwardClock(getTimeStep(), () => deferralWarnings().length >= 1);
+
+            await Promise.all([
+                forwardClock(getTimeStep(), () => pollerStruct.poller.isDestroyed()),
+                pollerStruct.poller.destroy()
+            ]);
+
+            const info = pollerStruct.poller.info();
+            assert.isTrue(info.terminated);
+            assert.deepStrictEqual(info.state.stats.cyclesDeferred, 1);
+            assert.deepStrictEqual(info.state.stats.statsCollected, 0);
+            assert.isEmpty(successfulReports());
+            assert.notIncludeMatch(coreStub.logger.messages.debug, /Starting polling cycle/);
+        });
     });
 });
